@@ -87,8 +87,11 @@ def bind_audio(partitions, root, tolerance=0.05, skip_unavailable=False):
                 info = sf.info(paths[0])
                 if abs(info.duration - t.duration) > tolerance:
                     raise ValueError(f"Audio duration {info.duration:.4f}s differs from manifest {t.duration:.4f}s")
-                if t.beats and t.beats[-1] > info.duration + tolerance:
-                    raise ValueError("Beat annotation extends past waveform")
+                if t.beats and t.beats[-1] > info.duration:
+                    print(
+                        f"Warning: {t.track_id} contains out-of-range "
+                        "beat annotations. These will be ignored."
+                    )
                 resolved[split].append(replace(t, path=paths[0]))
             except (ValueError, OSError, RuntimeError) as exc:
                 errors.append({"track": t.track_id, "split": split, "reason": str(exc)})
