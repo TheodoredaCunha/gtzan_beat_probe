@@ -102,6 +102,48 @@ Run both default checkpoints with the MLP probe:
 python train.py --variant both
 ```
 
+### Optional global-projection feature mode
+
+By default, `--features audio` runs the original 128-D frame-level probe.
+You can also concatenate the actual whole-track projected embedding returned by
+the with-chord-beat model to every frame (128 + 128 = 256 features):
+
+```bash
+python train.py --variant with_chord_beat --features audio_projected
+```
+
+Run the original with-chord-beat probe and the global-context probe together:
+
+```bash
+python train.py --variant with_chord_beat --features both
+```
+
+Or run the three MusicConRec experiments in one invocation:
+
+```bash
+python train.py --variant both --features both
+```
+
+`--probe mlp` or `--probe linear` still selects the architecture. The feature
+mode can also be set in `probe.feature_mode` in config.yaml. The global projection
+is obtained from the same full-track forward pass as the frame features (using
+`model.projected_embedding_key`, default `projected_embedding`). The 128-D
+global vector is broadcast and concatenated at sample loading time, never used
+as a substitute for the time-varying frames. Existing frame caches remain
+compatible; only the compact per-track global vector is cached separately.
+The first projected run may therefore need a complete encoder pass to populate
+the new global cache. The frame-only experiment remains unchanged.
+
+For an invocation containing both feature modes, probe results are stored in
+separate `audio/` and `audio_projected/` subdirectories within the variant run,
+with a combined summary at the variant run root. Single-mode runs retain the
+original results layout. Summaries identify `feature_mode` and `input_dim`.
+
+This is an offline global-context experiment, not a frame-wise projection
+head or a streaming beat tracker. It uses the with-chord-beat checkpoint and
+`pool_input`; original EnCodec and reconstruction-only use frame-only features.
+The input dimension and the resulting parameter count differ between probes.
+
 Or run each variant separately:
 
 ```bash
@@ -152,7 +194,8 @@ This adapter is based on your MusicConRec architecture and checkpoint naming.
 The private/current HF modeling file was not retrievable during authoring,
 so the real checkpoint hook must be verified in your environment. If the
 module path changed, inspect `model.named_modules()` and set
-model.pool_module in config.yaml. Do not use the projected clip embeddings.
+model.pool_module in config.yaml. Do not use projected clip embeddings alone. The optional audio_projected experiment
+uses a global projection only as additional per-frame context.
 
 There is a second feature source if you want to evaluate the continuously
 valued EnCodec encoder output directly:

@@ -23,11 +23,14 @@ model:
   pool_module: audio_pool
   encoder_module: encodec.encoder
   embedding_dim: 128
+  projected_embedding_dim: 128
+  projected_embedding_key: projected_embedding
   hop_samples: 320
   frame_offset_seconds: 0.0
   normalize_embeddings: false
 
 probe:
+  feature_mode: audio      # audio, audio_projected, both
   architecture: mlp        # mlp, linear
   hidden_dim: 512
   dropout: 0.2

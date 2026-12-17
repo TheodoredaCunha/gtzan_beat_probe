@@ -1,0 +1,724 @@
+diff --git a/README.md b/README.md
+index 8d8cd4c..c46c23b 100644
+--- a/README.md
++++ b/README.md
+@@ -102,6 +102,48 @@ Run both default checkpoints with the MLP probe:
+ python train.py --variant both
+ ```
+ 
++### Optional global-projection feature mode
++
++By default, `--features audio` runs the original 128-D frame-level probe.
++You can also concatenate the actual whole-track projected embedding returned by
++the with-chord-beat model to every frame (128 + 128 = 256 features):
++
++```bash
++python train.py --variant with_chord_beat --features audio_projected
++```
++
++Run the original with-chord-beat probe and the global-context probe together:
++
++```bash
++python train.py --variant with_chord_beat --features both
++```
++
++Or run the three MusicConRec experiments in one invocation:
++
++```bash
++python train.py --variant both --features both
++```
++
++`--probe mlp` or `--probe linear` still selects the architecture. The feature
++mode can also be set in `probe.feature_mode` in config.yaml. The global projection
++is obtained from the same full-track forward pass as the frame features (using
++`model.projected_embedding_key`, default `projected_embedding`). The 128-D
++global vector is broadcast and concatenated at sample loading time, never used
++as a substitute for the time-varying frames. Existing frame caches remain
++compatible; only the compact per-track global vector is cached separately.
++The first projected run may therefore need a complete encoder pass to populate
++the new global cache. The frame-only experiment remains unchanged.
++
++For an invocation containing both feature modes, probe results are stored in
++separate `audio/` and `audio_projected/` subdirectories within the variant run,
++with a combined summary at the variant run root. Single-mode runs retain the
++original results layout. Summaries identify `feature_mode` and `input_dim`.
++
++This is an offline global-context experiment, not a frame-wise projection
++head or a streaming beat tracker. It uses the with-chord-beat checkpoint and
++`pool_input`; original EnCodec and reconstruction-only use frame-only features.
++The input dimension and the resulting parameter count differ between probes.
++
+ Or run each variant separately:
+ 
+ ```bash
+@@ -152,7 +194,8 @@ This adapter is based on your MusicConRec architecture and checkpoint naming.
+ The private/current HF modeling file was not retrievable during authoring,
+ so the real checkpoint hook must be verified in your environment. If the
+ module path changed, inspect `model.named_modules()` and set
+-model.pool_module in config.yaml. Do not use the projected clip embeddings.
++model.pool_module in config.yaml. Do not use projected clip embeddings alone. The optional audio_projected experiment
++uses a global projection only as additional per-frame context.
+ 
+ There is a second feature source if you want to evaluate the continuously
+ valued EnCodec encoder output directly:
+diff --git a/config.yaml b/config.yaml
+index 831a431..67a5198 100644
+--- a/config.yaml
++++ b/config.yaml
+@@ -23,11 +23,14 @@ model:
+   pool_module: audio_pool
+   encoder_module: encodec.encoder
+   embedding_dim: 128
++  projected_embedding_dim: 128
++  projected_embedding_key: projected_embedding
+   hop_samples: 320
+   frame_offset_seconds: 0.0
+   normalize_embeddings: false
+ 
+ probe:
++  feature_mode: audio      # audio, audio_projected, both
+   architecture: mlp        # mlp, linear
+   hidden_dim: 512
+   dropout: 0.2
+diff --git a/src/dataset.py b/src/dataset.py
+index 6ab7cc1..290f5f7 100644
+--- a/src/dataset.py
++++ b/src/dataset.py
+@@ -39,10 +39,24 @@ class AudioDataset(Dataset):
+ class FrameDataset(Dataset):
+     def __init__(self, tracks, cached, config):
+         self.items = []
++        self.projections = []
++        self.feature_mode = config["probe"].get("feature_mode", "audio")
++        if self.feature_mode not in ("audio", "audio_projected"):
++            raise ValueError(f"Unknown concrete feature mode: {self.feature_mode}")
+         model = config["model"]
+         fps = config["dataset"]["sample_rate"] / model["hop_samples"]
+         for track in tracks:
+-            features, duration = cached[track.track_id]
++            record = cached[track.track_id]
++            features, duration = record[:2]
++            if self.feature_mode == "audio_projected":
++                if len(record) != 3:
++                    raise ValueError(f"Global projection unavailable for {track.track_id}.")
++                z = record[2]
++                if tuple(z.shape) != (int(model.get("projected_embedding_dim", 128)),):
++                    raise ValueError(f"Invalid projection shape for {track.track_id}: {tuple(z.shape)}")
++                self.projections.append(z)
++            else:
++                self.projections.append(None)
+             beats = cropped_beats(track.beats, duration)
+             labels = make_labels(beats, len(features), fps,
+                                  config["probe"]["label_smoothing_frames"],
+@@ -53,7 +67,13 @@ class FrameDataset(Dataset):
+         return len(self.items)
+ 
+     def __getitem__(self, index):
+-        return self.items[index]
++        features, *rest = self.items[index]
++        z = self.projections[index]
++        if z is not None:
++            # Repeat only in the current fetched sample: no T-by-D global
++            # projection is stored in the cache or duplicated in dataset RAM.
++            features = torch.cat((features, z.to(features.dtype).unsqueeze(0).expand(len(features), -1)), dim=-1)
++        return (features, *rest)
+ 
+ 
+ def collate_frames(rows):
+diff --git a/src/features.py b/src/features.py
+index 3ae0eb5..2b942b3 100644
+--- a/src/features.py
++++ b/src/features.py
+@@ -34,8 +34,48 @@ def cache_file(folder, key):
+     return Path(folder) / key["model"]["experiment_variant"] / f"{key['track']}-{digest[:24]}.pt"
+ 
+ 
+-def extract_split(backbone, tracks, config, device, model_info, cache_dir, split):
++def projected_identity(frame_key, config):
++    """Separate compact global cache; legacy frame-cache keys remain unchanged."""
++    m = config["model"]
++    return {**frame_key, "schema": "gtzan-beat-global-projection-v1",
++            "projected_embedding_key": m.get("projected_embedding_key", "projected_embedding"),
++            "projected_embedding_dim": int(m.get("projected_embedding_dim", 128))}
++
++
++def read_cached(folder, key, enabled, dtype, dim, rank):
++    path = cache_file(folder, key)
++    if not enabled or not path.exists():
++        return None
++    try:
++        saved = torch.load(path, map_location="cpu", weights_only=True)
++        x, duration = saved["features"], float(saved["duration"])
++        if (saved["identity"] == key and x.ndim == rank and x.shape[-1] == dim
++                and x.numel() > 0 and x.dtype == dtype and duration > 0
++                and torch.isfinite(x).all()):
++            return x, duration
++    except Exception as exc:
++        print(f"Rebuilding invalid cache {path.name}: {exc}")
++    return None
++
++
++def write_cached(folder, key, x, duration, enabled):
++    if not enabled:
++        return
++    path = cache_file(folder, key)
++    path.parent.mkdir(parents=True, exist_ok=True)
++    temp = path.with_suffix(f".{os.getpid()}.tmp")
++    try:
++        torch.save({"identity": key, "features": x, "duration": duration}, temp)
++        temp.replace(path)
++    finally:
++        temp.unlink(missing_ok=True)
++
++
++def extract_split(backbone, tracks, config, device, model_info, cache_dir, split, need_projected=False):
+     m, settings = config["model"], config["results"]
++    if need_projected and (model_info["experiment_variant"] != "with_chord_beat"
++                           or m["frame_source"] != "pool_input"):
++        raise ValueError("Global projection requires with_chord_beat and pool_input.")
+     dtype = {"float16": torch.float16, "float32": torch.float32}[settings["cache_dtype"]]
+     resolved = model_info.get("revision") or ""
+     enabled = settings["cache_features"] and bool(re.fullmatch(r"[0-9a-fA-F]{40}", resolved))
+@@ -43,47 +83,51 @@ def extract_split(backbone, tracks, config, device, model_info, cache_dir, split
+         print("Cache disabled: no immutable model revision available.")
+     dataset = AudioDataset(tracks, config["dataset"]["sample_rate"])
+     keys = {t.track_id: identity(t, config, model_info) for t in tracks}
+-    outputs = {}
++    frames, projections = {}, {}
+     missing = []
+     for i, track in enumerate(tracks):
+-        key = keys[track.track_id]
+-        path = cache_file(cache_dir, key)
+-        if enabled and path.exists():
+-            try:
+-                saved = torch.load(path, map_location="cpu", weights_only=True)
+-                x, duration = saved["features"], float(saved["duration"])
+-                if (saved["identity"] == key and x.ndim == 2 and len(x) > 0
+-                        and x.shape[1] == m["embedding_dim"] and x.dtype == dtype
+-                        and duration > 0 and torch.isfinite(x).all()):
+-                    outputs[track.track_id] = (x, duration)
+-                    continue
+-            except Exception as exc:
+-                print(f"Rebuilding invalid cache {path.name}: {exc}")
+-        missing.append(i)
+-    print(f"{split}: {len(outputs)} cached, {len(missing)} to extract")
++        tid = track.track_id
++        x = read_cached(cache_dir, keys[tid], enabled, dtype, m["embedding_dim"], 2)
++        if x is not None:
++            frames[tid] = x
++        if need_projected:
++            z = read_cached(cache_dir, projected_identity(keys[tid], config), enabled,
++                            dtype, int(m.get("projected_embedding_dim", 128)), 1)
++            if z is not None:
++                projections[tid] = z
++        if x is None or (need_projected and (z is None or x[1] != z[1])):
++            missing.append(i)
++    print(f"{split}: {len(tracks) - len(missing)} fully cached, {len(missing)} to extract")
+     if missing:
+         loader = DataLoader(Subset(dataset, missing), batch_size=1, shuffle=False,
+                             num_workers=config["dataset"]["num_workers"],
+                             pin_memory=device.type == "cuda")
+         for ids, audio, durations in tqdm(loader, desc=f"Frame extraction [{split}]"):
+             tid = ids[0]
+-            x = extract_frame_embeddings(backbone, audio.to(device, non_blocking=True),
+-                                         config, model_info["experiment_variant"])
+-            x = x.squeeze(0).to(device="cpu", dtype=dtype).contiguous().clone()
++            result = extract_frame_embeddings(backbone, audio.to(device, non_blocking=True),
++                                              config, model_info["experiment_variant"],
++                                              need_projected=need_projected)
++            x, z = result if need_projected else (result, None)
+             duration = durations.item()
+-            if not torch.isfinite(x).all():
+-                raise RuntimeError(f"Nonfinite cached precision features: {tid}")
+-            outputs[tid] = (x, duration)
+-            if enabled:
+-                key = keys[tid]
+-                path = cache_file(cache_dir, key)
+-                path.parent.mkdir(parents=True, exist_ok=True)
+-                temp = path.with_suffix(f".{os.getpid()}.tmp")
+-                try:
+-                    torch.save({"identity": key, "features": x, "duration": duration}, temp)
+-                    temp.replace(path)
+-                finally:
+-                    temp.unlink(missing_ok=True)
+-    if set(outputs) != set(keys):
++            key = keys[tid]
++            # If the legacy frame cache is valid, keep its exact contents.
++            # Extract missing global projections from a complete track forward.
++            if tid not in frames or frames[tid][1] != duration:
++                x = x.squeeze(0).to(device="cpu", dtype=dtype).contiguous().clone()
++                if not torch.isfinite(x).all():
++                    raise RuntimeError(f"Nonfinite cached precision frame features: {tid}")
++                frames[tid] = (x, duration)
++                write_cached(cache_dir, key, x, duration, enabled)
++            if need_projected and (tid not in projections or projections[tid][1] != duration):
++                z = z.squeeze(0).to(device="cpu", dtype=dtype).contiguous().clone()
++                if not torch.isfinite(z).all():
++                    raise RuntimeError(f"Nonfinite cached precision global projection: {tid}")
++                projections[tid] = (z, duration)
++                write_cached(cache_dir, projected_identity(key, config), z, duration, enabled)
++    if set(frames) != set(keys):
+         raise RuntimeError("Extracted track identities differ from manifest.")
+-    return outputs
++    if not need_projected:
++        return frames
++    if set(projections) != set(keys) or any(frames[t][1] != projections[t][1] for t in keys):
++        raise RuntimeError("Global projection cache is inconsistent with frame cache.")
++    return {tid: (*frames[tid], projections[tid][0]) for tid in keys}
+diff --git a/src/main.py b/src/main.py
+index 825a967..ae23b89 100644
+--- a/src/main.py
++++ b/src/main.py
+@@ -16,6 +16,9 @@ def parse_args():
+     p.add_argument("--config", type=Path, default=Path(__file__).resolve().parents[1] / "config.yaml")
+     p.add_argument("--variant", choices=["without_chord_beat", "with_chord_beat", "both", "encodec"])
+     p.add_argument("--probe", choices=["mlp", "linear"])
++    p.add_argument("--features", "--feature-mode", dest="features",
++                   choices=["audio", "audio_projected", "both"],
++                   help="Frame-only, frames + global projection, or both")
+     p.add_argument("--frame-source", choices=["pool_input", "encoder_latents"])
+     p.add_argument("--selection", choices=["f1", "loss"], help="Validation checkpoint criterion")
+     p.add_argument("--epochs", type=int)
+@@ -31,16 +34,20 @@ def load_config(args):
+     for arg, section, key in (
+         ("variant", "model", "experiment_variant"), ("probe", "probe", "architecture"),
+         ("frame_source", "model", "frame_source"), ("selection", "probe", "selection"),
+-        ("epochs", "probe", "epochs")
++        ("epochs", "probe", "epochs"), ("features", "probe", "feature_mode")
+     ):
+         value = getattr(args, arg)
+         if value is not None:
+             config[section][key] = value
++    config["probe"].setdefault("feature_mode", "audio")
++    config["model"].setdefault("projected_embedding_key", "projected_embedding")
++    config["model"].setdefault("projected_embedding_dim", 128)
+     if args.device:
+         config["device"] = args.device
+     if args.no_cache:
+         config["results"]["cache_features"] = False
+     for section, key in [("dataset", "sample_rate"), ("model", "hop_samples"), ("model", "embedding_dim"),
++                         ("model", "projected_embedding_dim"),
+                          ("probe", "epochs"), ("probe", "batch_size"), ("probe", "hidden_dim")]:
+         if int(config[section][key]) != config[section][key] or config[section][key] < 1:
+             raise ValueError(f"{section}.{key} must be a positive integer.")
+@@ -51,9 +58,29 @@ def load_config(args):
+     return config
+ 
+ 
++def select_modes(variant, selection, frame_source):
++    if selection == "audio":
++        return ["audio"]
++    if selection not in ("audio_projected", "both"):
++        raise ValueError(f"Unknown feature mode: {selection}")
++    if variant == "with_chord_beat" and frame_source == "pool_input":
++        return ["audio", "audio_projected"] if selection == "both" else ["audio_projected"]
++    if variant in ("without_chord_beat", "encodec") and selection == "both":
++        return ["audio"]
++    raise ValueError("audio_projected requires --variant with_chord_beat and --frame-source pool_input. "
++                     "To run all three MusicConRec experiments, use --variant both --features both.")
++
++
+ def main():
+     args = parse_args()
+     config = load_config(args)
++    chosen = config["model"]["experiment_variant"]
++    variants = ["without_chord_beat", "with_chord_beat"] if chosen == "both" else [chosen]
++    if any(v not in {"without_chord_beat", "with_chord_beat", "encodec"} for v in variants):
++        raise ValueError(f"Unknown variant: {chosen}")
++    mode_plan = {v: select_modes(v, config["probe"]["feature_mode"], config["model"]["frame_source"])
++                 for v in variants}
++    print("Experiments:", mode_plan)
+     base = args.config.resolve().parent
+     data = config["dataset"]
+     folder = (base / data["manifest_dir"]).resolve()
+@@ -73,7 +100,7 @@ def main():
+     from .dataset import FrameDataset
+     from .evaluate import make_decoder
+     from .features import extract_split
+-    from .models import load_backbone
++    from .models import load_backbone, probe_input_dim
+     from .train import train_probe, set_seed
+ 
+     if not args.extract_only:
+@@ -86,10 +113,6 @@ def main():
+         raise RuntimeError("CUDA requested but unavailable.")
+     print("Device:", device)
+     results = (base / config["results"]["root"]).resolve()
+-    chosen = config["model"]["experiment_variant"]
+-    variants = ["without_chord_beat", "with_chord_beat"] if chosen == "both" else [chosen]
+-    if any(v not in {"without_chord_beat", "with_chord_beat", "encodec"} for v in variants):
+-        raise ValueError(f"Unknown variant: {chosen}")
+     if args.extract_only and not config["results"]["cache_features"]:
+         raise ValueError("--extract-only requires feature caching.")
+     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+@@ -101,51 +124,77 @@ def main():
+     rows = []
+     for variant in variants:
+         set_seed(config["seed"])
++        modes = mode_plan[variant]
+         run_cfg = copy.deepcopy(config)
+         run_cfg["model"]["experiment_variant"] = variant
+-        output = results / variant / run_id
+-        output.mkdir(parents=True, exist_ok=False)
+-        save_manifest(output / "split_manifest.csv", partitions)
+-        save_json(output / "excluded_tracks.json", errors)
+-        save_json(output / "manifest_source.json", manifest_info)
+-        (output / "config.yaml").write_text(yaml.safe_dump(run_cfg, sort_keys=False), encoding="utf-8")
++        if len(modes) == 1:
++            run_cfg["probe"]["feature_mode"] = modes[0]
++        run_dir = results / variant / run_id
++        run_dir.mkdir(parents=True, exist_ok=False)
++        save_manifest(run_dir / "split_manifest.csv", partitions)
++        save_json(run_dir / "excluded_tracks.json", errors)
++        save_json(run_dir / "manifest_source.json", manifest_info)
++        (run_dir / "config.yaml").write_text(yaml.safe_dump(run_cfg, sort_keys=False), encoding="utf-8")
+         backbone, model_info = load_backbone(run_cfg, variant, device)
+         print(f"Model: {model_info}")
+-        save_json(output / "model_source.json", model_info)
++        save_json(run_dir / "model_source.json", model_info)
+         if args.extract_only:
+             import re
+             if not re.fullmatch(r"[0-9a-fA-F]{40}", model_info.get("revision") or ""):
+                 raise ValueError("--extract-only requires an immutable model revision to cache safely.")
+-        extracted = {}
++        cached = {}
+         for split, tracks in partitions.items():
+             frames = extract_split(backbone, tracks, run_cfg, device, model_info,
+-                                   results / "feature_cache", split)
++                                   results / "feature_cache", split,
++                                   need_projected="audio_projected" in modes)
+             if not args.extract_only:
+-                extracted[split] = FrameDataset(tracks, frames, run_cfg)
++                cached[split] = frames
+             del frames
+         del backbone
+         if device.type == "cuda":
+             torch.cuda.empty_cache()
+         if args.extract_only:
+-            print(f"Extraction complete: {output}")
++            print(f"Extraction complete: {run_dir}")
+             continue
+-        metadata = {**model_info, "run_id": run_id, "device": str(device), "task": "beat_tracking",
+-                    "manifest_sha256": manifest_info["sha256"], "excluded_track_count": len(errors)}
+-        metrics = train_probe(extracted, run_cfg, device, output, metadata)
+-        summary = {k: metrics[k] for k in (
+-            "experiment_variant", "subfolder", "frame_source", "architecture", "fps",
+-            "tolerance_seconds", "best_epoch", "best_valid_beat_f1", "test_beat_f1",
+-            "train_tracks", "valid_tracks", "test_tracks", "excluded_track_count")}
+-        save_csv(output / "summary.csv", [summary])
+-        save_json(output / "summary.json", [summary])
+-        rows.append(summary)
+-        if len(variants) > 1:
+-            comparison = results / "comparisons" / run_id
+-            comparison.mkdir(parents=True, exist_ok=True)
+-            save_csv(comparison / "summary.csv", rows)
+-            save_json(comparison / "summary.json", rows)
+-        del extracted
+-        print(f"Results: {output}")
++        variant_rows = []
++        for mode in modes:
++            mode_cfg = copy.deepcopy(run_cfg)
++            mode_cfg["probe"]["feature_mode"] = mode
++            # Preserve the original single-experiment results layout. Separate
++            # multiple probes when both feature modes run together.
++            output = run_dir if len(modes) == 1 else run_dir / mode
++            if output != run_dir:
++                output.mkdir()
++                save_manifest(output / "split_manifest.csv", partitions)
++                save_json(output / "excluded_tracks.json", errors)
++                save_json(output / "manifest_source.json", manifest_info)
++                save_json(output / "model_source.json", model_info)
++                (output / "config.yaml").write_text(yaml.safe_dump(mode_cfg, sort_keys=False), encoding="utf-8")
++            extracted = {split: FrameDataset(tracks, cached[split], mode_cfg)
++                         for split, tracks in partitions.items()}
++            metadata = {**model_info, "run_id": run_id, "device": str(device), "task": "beat_tracking",
++                        "feature_mode": mode, "input_dim": probe_input_dim(mode_cfg),
++                        "manifest_sha256": manifest_info["sha256"], "excluded_track_count": len(errors)}
++            print(f"Training {variant} / {mode}: {metadata['input_dim']} features per frame")
++            metrics = train_probe(extracted, mode_cfg, device, output, metadata)
++            summary = {k: metrics[k] for k in (
++                "experiment_variant", "subfolder", "frame_source", "feature_mode", "input_dim",
++                "architecture", "fps", "tolerance_seconds", "best_epoch", "best_valid_beat_f1",
++                "test_beat_f1", "train_tracks", "valid_tracks", "test_tracks", "excluded_track_count")}
++            save_csv(output / "summary.csv", [summary])
++            save_json(output / "summary.json", [summary])
++            rows.append(summary)
++            variant_rows.append(summary)
++            if len(variants) > 1:
++                comparison = results / "comparisons" / run_id
++                comparison.mkdir(parents=True, exist_ok=True)
++                save_csv(comparison / "summary.csv", rows)
++                save_json(comparison / "summary.json", rows)
++            del extracted
++            print(f"Results: {output}")
++        save_csv(run_dir / "summary.csv", variant_rows)
++        save_json(run_dir / "summary.json", variant_rows)
++        del cached
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/src/models.py b/src/models.py
+index c9d59e0..0e7431d 100644
+--- a/src/models.py
++++ b/src/models.py
+@@ -1,4 +1,6 @@
+ """Frozen backbones and shallow, frame-wise probes."""
++from collections.abc import Mapping
++
+ import torch
+ from torch import nn
+ 
+@@ -18,9 +20,19 @@ class BeatTrackingProbe(nn.Module):
+         return self.net(x).squeeze(-1)
+ 
+ 
++def probe_input_dim(config):
++    m = config["model"]
++    mode = config["probe"].get("feature_mode", "audio")
++    if mode == "audio":
++        return int(m["embedding_dim"])
++    if mode == "audio_projected":
++        return int(m["embedding_dim"]) + int(m.get("projected_embedding_dim", 128))
++    raise ValueError(f"Expected a concrete probe feature mode, got {mode!r}")
++
++
+ def make_probe(config):
+-    m, p = config["model"], config["probe"]
+-    return BeatTrackingProbe(m["embedding_dim"], p["hidden_dim"], p["dropout"], p["architecture"])
++    p = config["probe"]
++    return BeatTrackingProbe(probe_input_dim(config), p["hidden_dim"], p["dropout"], p["architecture"])
+ 
+ 
+ def load_backbone(config, variant, device):
+@@ -76,9 +88,11 @@ def frame_matrix(value, batch_size, expected_frames, dim):
+ 
+ 
+ @torch.inference_mode()
+-def extract_frame_embeddings(backbone, audio, config, variant):
+-    """Extract the full chronological sequence; do not mean/attention pool frames."""
++def extract_frame_embeddings(backbone, audio, config, variant, need_projected=False):
++    """Return chronological frames, optionally with the actual pooled global projection."""
+     m = config["model"]
++    if need_projected and (variant != "with_chord_beat" or m["frame_source"] != "pool_input"):
++        raise ValueError("Global projection requires the with-chord-beat pooling-input representation.")
+     expected = (audio.shape[-1] + m["hop_samples"] - 1) // m["hop_samples"]
+     if m["frame_source"] == "pool_input":
+         # Hook the exact input to the existing pooling layer. The HF repository
+@@ -99,7 +113,7 @@ def extract_frame_embeddings(backbone, audio, config, variant):
+ 
+         handle = module.register_forward_pre_hook(capture, with_kwargs=True)
+         try:
+-            backbone(audio)
++            outputs = backbone(audio)
+         finally:
+             handle.remove()
+         if len(calls) != 1:
+@@ -120,4 +134,24 @@ def extract_frame_embeddings(backbone, audio, config, variant):
+         result = torch.nn.functional.normalize(result, dim=-1)
+     if not torch.isfinite(result).all():
+         raise ValueError("Non-finite frame embeddings.")
+-    return result
++    if not need_projected:
++        return result
++
++    # Use the model's actual projected whole-track output, NOT the projection
++    # head applied independently to frame embeddings.
++    key = m.get("projected_embedding_key", "projected_embedding")
++    z = outputs.get(key) if isinstance(outputs, Mapping) else getattr(outputs, key, None)
++    if z is None:
++        keys = list(outputs.keys()) if hasattr(outputs, "keys") else []
++        raise KeyError(f"Missing global projection {key!r}; model output keys: {keys}. "
++                       "Set model.projected_embedding_key to the actual HF output field.")
++    expected_shape = (len(audio), int(m.get("projected_embedding_dim", 128)))
++    if not torch.is_tensor(z) or tuple(z.shape) != expected_shape:
++        raise ValueError(f"Expected global projection shape {expected_shape}, "
++                         f"got {getattr(z, 'shape', type(z))}.")
++    z = z.float()
++    if m["normalize_embeddings"]:
++        z = torch.nn.functional.normalize(z, dim=-1)
++    if not torch.isfinite(z).all():
++        raise ValueError("Non-finite global projected embeddings.")
++    return result, z
+diff --git a/src/train.py b/src/train.py
+index 0a2879a..41846fe 100644
+--- a/src/train.py
++++ b/src/train.py
+@@ -10,7 +10,7 @@ from tqdm.auto import tqdm
+ 
+ from .dataset import collate_frames
+ from .evaluate import evaluate_track, make_decoder
+-from .models import make_probe
++from .models import make_probe, probe_input_dim
+ from .reporting import save_csv, save_history, save_json
+ 
+ 
+@@ -130,6 +130,8 @@ def train_probe(datasets, config, device, output, metadata):
+     metrics = {
+         **metadata, "architecture": p["architecture"], "embedding_dim": config["model"]["embedding_dim"],
+         "frame_source": config["model"]["frame_source"],
++        "feature_mode": p.get("feature_mode", "audio"),
++        "input_dim": probe_input_dim(config),
+         "fps": config["dataset"]["sample_rate"] / config["model"]["hop_samples"],
+         "tolerance_seconds": config["evaluation"]["tolerance_seconds"],
+         "best_epoch": best_epoch, "selection": p["selection"],
+diff --git a/tests/test_global_projection.py b/tests/test_global_projection.py
+new file mode 100644
+index 0000000..cbecab9
+--- /dev/null
++++ b/tests/test_global_projection.py
+@@ -0,0 +1,155 @@
++"""Tests for frame concatenation, feature-mode selection, and compact global cache."""
++import importlib.util
++from pathlib import Path
++import tempfile
++import unittest
++from unittest.mock import patch
++
++import numpy as np
++import yaml
++from src.main import select_modes
++
++HAS_TORCH = importlib.util.find_spec("torch") is not None
++HAS_AUDIO = importlib.util.find_spec("soundfile") is not None
++HAS_TQDM = importlib.util.find_spec("tqdm") is not None
++
++
++def config():
++    return yaml.safe_load((Path(__file__).parents[1] / "config.yaml").read_text())
++
++
++class TestModeSelection(unittest.TestCase):
++    def test_three_experiments(self):
++        self.assertEqual(select_modes("without_chord_beat", "both", "pool_input"), ["audio"])
++        self.assertEqual(select_modes("with_chord_beat", "both", "pool_input"),
++                         ["audio", "audio_projected"])
++        self.assertEqual(select_modes("with_chord_beat", "audio_projected", "pool_input"),
++                         ["audio_projected"])
++        self.assertEqual(select_modes("with_chord_beat", "audio", "pool_input"), ["audio"])
++
++    def test_reject_unavailable_projection(self):
++        for variant, source in (("without_chord_beat", "pool_input"),
++                                ("encodec", "encoder_latents"),
++                                ("with_chord_beat", "encoder_latents")):
++            with self.assertRaises(ValueError):
++                select_modes(variant, "audio_projected", source)
++
++
++@unittest.skipUnless(HAS_TORCH, "PyTorch unavailable")
++class TestGlobalProjection(unittest.TestCase):
++    def test_same_forward_projection_and_shape(self):
++        import torch
++        from torch import nn
++        from src.models import extract_frame_embeddings, make_probe
++        class MockPool(nn.Module):
++            def forward(self, x):
++                return x.mean(dim=1)
++
++        class MockModel(nn.Module):
++            def __init__(self):
++                super().__init__()
++                self.audio_pool = MockPool()
++                self.calls = 0
++
++            def forward(self, audio):
++                self.calls += 1
++                frames = torch.arange(150, dtype=audio.dtype).reshape(1, 150, 1)
++                frames = frames.expand(len(audio), -1, 128)
++                pooled = self.audio_pool(frames)
++                return {"audio_embedding": pooled, "projected_embedding": pooled * 2}
++
++        c = config()
++        model = MockModel()
++        frames, z = extract_frame_embeddings(model, torch.zeros(2, 1, 48000), c,
++                                              "with_chord_beat", need_projected=True)
++        self.assertEqual(model.calls, 1)
++        self.assertEqual(tuple(frames.shape), (2, 150, 128))
++        self.assertEqual(tuple(z.shape), (2, 128))
++        self.assertTrue(torch.all(z == 149.0))
++        self.assertEqual(len(model.audio_pool._forward_pre_hooks), 0)
++        c["probe"]["feature_mode"] = "audio_projected"
++        joined = torch.cat((frames, z[:, None, :].expand(-1, frames.shape[1], -1)), dim=-1)
++        self.assertEqual(tuple(make_probe(c)(joined.clone()).shape), (2, 150))
++        c["probe"]["feature_mode"] = "audio"
++        self.assertEqual(tuple(make_probe(c)(frames.clone()).shape), (2, 150))
++
++    def test_missing_output_fails(self):
++        import torch
++        from torch import nn
++        from src.models import extract_frame_embeddings
++        class MissingProjection(nn.Module):
++            def __init__(self):
++                super().__init__()
++                self.audio_pool = nn.Identity()
++
++            def forward(self, audio):
++                return {"audio_embedding": self.audio_pool(torch.zeros(len(audio), 150, 128)).mean(1)}
++
++        with self.assertRaisesRegex(KeyError, "Missing global projection"):
++            extract_frame_embeddings(MissingProjection(), torch.zeros(1, 1, 48000),
++                                     config(), "with_chord_beat", need_projected=True)
++
++
++@unittest.skipUnless(HAS_TORCH and HAS_AUDIO and HAS_TQDM, "Audio pipeline deps unavailable")
++class TestGlobalDatasetCache(unittest.TestCase):
++    def test_concatenation_and_labels(self):
++        import torch
++        from src.dataset import FrameDataset, collate_frames
++        from src.splits import Track
++        c = config()
++        track = Track("blues.00000", "blues", 2., (.5, 1.))
++        frames = torch.arange(150 * 128, dtype=torch.float32).reshape(150, 128)
++        z = torch.arange(128, dtype=torch.float32)
++        records = {track.track_id: (frames, 2., z)}
++        c["probe"]["feature_mode"] = "audio"
++        old = FrameDataset([track], records, c)
++        c["probe"]["feature_mode"] = "audio_projected"
++        new = FrameDataset([track], records, c)
++        x, y, *rest = new[0]
++        self.assertEqual(tuple(x.shape), (150, 256))
++        self.assertTrue(torch.equal(x[:, :128], old[0][0]))
++        self.assertTrue(torch.equal(x[:, 128:], z.expand(150, -1)))
++        self.assertTrue(torch.equal(y, old[0][1]))
++        _, _, mask, lengths, *_ = collate_frames([new[0]])
++        self.assertEqual(int(mask.sum()), 150)
++        self.assertEqual(lengths.tolist(), [150])
++        # Stored per-track features remain 128-dimensional, not duplicated.
++        self.assertEqual(tuple(new.items[0][0].shape), (150, 128))
++
++    def test_reuse_existing_frame_cache_and_add_global_projection(self):
++        import torch
++        import soundfile as sf
++        from src.features import extract_split, identity, cache_file, projected_identity
++        from src.splits import Track
++        c = config()
++        c["dataset"]["num_workers"] = 0
++        info = {"experiment_variant": "with_chord_beat", "model_id": "mock",
++                "subfolder": "with_chord_beat/stage2_best", "revision": "a" * 40}
++        device = torch.device("cpu")
++        with tempfile.TemporaryDirectory() as tmp:
++            root = Path(tmp)
++            wav = root / "blues.00000.wav"
++            sf.write(wav, np.zeros(48000, dtype=np.float32), 24000)
++            track = Track("blues.00000", "blues", 2., (.5, 1.), wav)
++            cache = root / "cache"
++            x_original = torch.ones(1, 150, 128)
++            x_recomputed = torch.zeros(1, 150, 128)
++            z = torch.full((1, 128), 3.0)
++            with patch("src.features.extract_frame_embeddings",
++                       side_effect=[x_original, (x_recomputed, z)]) as extract:
++                first = extract_split(None, [track], c, device, info, cache, "train")
++                old_file = cache_file(cache, identity(track, c, info))
++                old_bytes = old_file.read_bytes()
++                second = extract_split(None, [track], c, device, info, cache, "train", need_projected=True)
++                third = extract_split(None, [track], c, device, info, cache, "train", need_projected=True)
++                self.assertEqual(extract.call_count, 2)
++                self.assertEqual(old_file.read_bytes(), old_bytes)
++                self.assertTrue(torch.equal(first[track.track_id][0], second[track.track_id][0]))
++                self.assertTrue(torch.equal(second[track.track_id][2], third[track.track_id][2]))
++                self.assertEqual(tuple(third[track.track_id][2].shape), (128,))
++                projection_file = cache_file(cache, projected_identity(identity(track, c, info), c))
++                self.assertTrue(projection_file.exists())
++
++
++if __name__ == "__main__":
++    unittest.main()

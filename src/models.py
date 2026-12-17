@@ -1,4 +1,6 @@
 """Frozen backbones and shallow, frame-wise probes."""
+from collections.abc import Mapping
+
 import torch
 from torch import nn
 
@@ -18,9 +20,19 @@ class BeatTrackingProbe(nn.Module):
         return self.net(x).squeeze(-1)
 
 
+def probe_input_dim(config):
+    m = config["model"]
+    mode = config["probe"].get("feature_mode", "audio")
+    if mode == "audio":
+        return int(m["embedding_dim"])
+    if mode == "audio_projected":
+        return int(m["embedding_dim"]) + int(m.get("projected_embedding_dim", 128))
+    raise ValueError(f"Expected a concrete probe feature mode, got {mode!r}")
+
+
 def make_probe(config):
-    m, p = config["model"], config["probe"]
-    return BeatTrackingProbe(m["embedding_dim"], p["hidden_dim"], p["dropout"], p["architecture"])
+    p = config["probe"]
+    return BeatTrackingProbe(probe_input_dim(config), p["hidden_dim"], p["dropout"], p["architecture"])
 
 
 def load_backbone(config, variant, device):
@@ -76,9 +88,11 @@ def frame_matrix(value, batch_size, expected_frames, dim):
 
 
 @torch.inference_mode()
-def extract_frame_embeddings(backbone, audio, config, variant):
-    """Extract the full chronological sequence; do not mean/attention pool frames."""
+def extract_frame_embeddings(backbone, audio, config, variant, need_projected=False):
+    """Return chronological frames, optionally with the actual pooled global projection."""
     m = config["model"]
+    if need_projected and (variant != "with_chord_beat" or m["frame_source"] != "pool_input"):
+        raise ValueError("Global projection requires the with-chord-beat pooling-input representation.")
     expected = (audio.shape[-1] + m["hop_samples"] - 1) // m["hop_samples"]
     if m["frame_source"] == "pool_input":
         # Hook the exact input to the existing pooling layer. The HF repository
@@ -99,7 +113,7 @@ def extract_frame_embeddings(backbone, audio, config, variant):
 
         handle = module.register_forward_pre_hook(capture, with_kwargs=True)
         try:
-            backbone(audio)
+            outputs = backbone(audio)
         finally:
             handle.remove()
         if len(calls) != 1:
@@ -120,4 +134,24 @@ def extract_frame_embeddings(backbone, audio, config, variant):
         result = torch.nn.functional.normalize(result, dim=-1)
     if not torch.isfinite(result).all():
         raise ValueError("Non-finite frame embeddings.")
-    return result
+    if not need_projected:
+        return result
+
+    # Use the model's actual projected whole-track output, NOT the projection
+    # head applied independently to frame embeddings.
+    key = m.get("projected_embedding_key", "projected_embedding")
+    z = outputs.get(key) if isinstance(outputs, Mapping) else getattr(outputs, key, None)
+    if z is None:
+        keys = list(outputs.keys()) if hasattr(outputs, "keys") else []
+        raise KeyError(f"Missing global projection {key!r}; model output keys: {keys}. "
+                       "Set model.projected_embedding_key to the actual HF output field.")
+    expected_shape = (len(audio), int(m.get("projected_embedding_dim", 128)))
+    if not torch.is_tensor(z) or tuple(z.shape) != expected_shape:
+        raise ValueError(f"Expected global projection shape {expected_shape}, "
+                         f"got {getattr(z, 'shape', type(z))}.")
+    z = z.float()
+    if m["normalize_embeddings"]:
+        z = torch.nn.functional.normalize(z, dim=-1)
+    if not torch.isfinite(z).all():
+        raise ValueError("Non-finite global projected embeddings.")
+    return result, z

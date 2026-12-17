@@ -10,7 +10,7 @@ from tqdm.auto import tqdm
 
 from .dataset import collate_frames
 from .evaluate import evaluate_track, make_decoder
-from .models import make_probe
+from .models import make_probe, probe_input_dim
 from .reporting import save_csv, save_history, save_json
 
 
@@ -130,6 +130,8 @@ def train_probe(datasets, config, device, output, metadata):
     metrics = {
         **metadata, "architecture": p["architecture"], "embedding_dim": config["model"]["embedding_dim"],
         "frame_source": config["model"]["frame_source"],
+        "feature_mode": p.get("feature_mode", "audio"),
+        "input_dim": probe_input_dim(config),
         "fps": config["dataset"]["sample_rate"] / config["model"]["hop_samples"],
         "tolerance_seconds": config["evaluation"]["tolerance_seconds"],
         "best_epoch": best_epoch, "selection": p["selection"],

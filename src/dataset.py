@@ -39,10 +39,24 @@ class AudioDataset(Dataset):
 class FrameDataset(Dataset):
     def __init__(self, tracks, cached, config):
         self.items = []
+        self.projections = []
+        self.feature_mode = config["probe"].get("feature_mode", "audio")
+        if self.feature_mode not in ("audio", "audio_projected"):
+            raise ValueError(f"Unknown concrete feature mode: {self.feature_mode}")
         model = config["model"]
         fps = config["dataset"]["sample_rate"] / model["hop_samples"]
         for track in tracks:
-            features, duration = cached[track.track_id]
+            record = cached[track.track_id]
+            features, duration = record[:2]
+            if self.feature_mode == "audio_projected":
+                if len(record) != 3:
+                    raise ValueError(f"Global projection unavailable for {track.track_id}.")
+                z = record[2]
+                if tuple(z.shape) != (int(model.get("projected_embedding_dim", 128)),):
+                    raise ValueError(f"Invalid projection shape for {track.track_id}: {tuple(z.shape)}")
+                self.projections.append(z)
+            else:
+                self.projections.append(None)
             beats = cropped_beats(track.beats, duration)
             labels = make_labels(beats, len(features), fps,
                                  config["probe"]["label_smoothing_frames"],
@@ -53,7 +67,13 @@ class FrameDataset(Dataset):
         return len(self.items)
 
     def __getitem__(self, index):
-        return self.items[index]
+        features, *rest = self.items[index]
+        z = self.projections[index]
+        if z is not None:
+            # Repeat only in the current fetched sample: no T-by-D global
+            # projection is stored in the cache or duplicated in dataset RAM.
+            features = torch.cat((features, z.to(features.dtype).unsqueeze(0).expand(len(features), -1)), dim=-1)
+        return (features, *rest)
 
 
 def collate_frames(rows):
