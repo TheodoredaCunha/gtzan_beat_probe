@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+dataset/genres/
+!dataset/README.md
+!dataset/splits/
+dataset/splits/*
+!dataset/splits/.gitkeep
+training_results/*
+!training_results/.gitkeep

@@ -1,0 +1,55 @@
+seed: 42
+device: auto
+
+dataset:
+  root: dataset
+  manifest_dir: dataset/splits
+  manifest_repo: m-a-p/GTZAN
+  manifest_revision: main
+  sample_rate: 24000
+  duration_tolerance_seconds: 0.05
+  # Strict by default: never silently use a reduced test set.
+  skip_unavailable: false
+  num_workers: 2
+
+model:
+  model_id: theodoredc/MusicConRec
+  revision: null
+  experiment_variant: both  # without_chord_beat, with_chord_beat, both, encodec
+  with_chord_beat_subfolder: with_chord_beat/stage2_best
+  without_chord_beat_subfolder: without_chord_beat/reconstruction_best
+  trust_remote_code: true
+  frame_source: pool_input  # pool_input or encoder_latents
+  pool_module: audio_pool
+  encoder_module: encodec.encoder
+  embedding_dim: 128
+  hop_samples: 320
+  frame_offset_seconds: 0.0
+  normalize_embeddings: false
+
+probe:
+  architecture: mlp        # mlp, linear
+  hidden_dim: 512
+  dropout: 0.2
+  learning_rate: 0.001
+  weight_decay: 0.0001
+  epochs: 20
+  batch_size: 8            # complete tracks per probe batch
+  label_smoothing_frames: 1
+  pos_weight: null         # null, auto, or positive number
+  selection: f1            # f1 (DBN on validation every epoch), loss (faster)
+
+evaluation:
+  tolerance_seconds: 0.02
+  dbn:
+    min_bpm: 55
+    max_bpm: 215
+    transition_lambda: 100
+    observation_lambda: 16
+    threshold: 0.0
+    correct: true
+
+results:
+  root: training_results
+  cache_features: true
+  cache_dtype: float16     # float16 or float32 on disk and in CPU RAM
